@@ -6,7 +6,6 @@ module.exports = {
   testMatch: ['**/*.test.ts'],
   collectCoverageFrom: [
     'src/**/*.ts',
-    '!src/dashboard.html',
     '!src/types.ts'
   ],
   coverageThreshold: {
