@@ -63,9 +63,9 @@ describe('extractTokenUsage', () => {
     expect(extractTokenUsage(body)).toEqual({ input: 100, output: 200 })
   })
 
-  it('extracts input/output from OpenAI usage object', () => {
+  it('returns null for OpenAI usage format (not supported)', () => {
     const body = { usage: { prompt_tokens: 50, completion_tokens: 75 } }
-    expect(extractTokenUsage(body)).toEqual({ input: 50, output: 75 })
+    expect(extractTokenUsage(body)).toBeNull()
   })
 
   it('returns null when usage is absent', () => {

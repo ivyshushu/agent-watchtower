@@ -11,6 +11,12 @@ const PROXY_PORT = 7701
 // Pure logic — exported for unit tests
 // ---------------------------------------------------------------------------
 
+// NOTE: All payload parsing below assumes the Anthropic Messages API wire format.
+// Supporting Codex (OpenAI) or Gemini would require per-agent format adapters
+// before these functions are called. Until then, only Claude traffic is parsed
+// correctly — other agents will show up in the dashboard but with no prompt or
+// status detail.
+
 export function extractUserPrompt(body: Record<string, unknown>): string | null {
   const messages = body.messages
   if (!Array.isArray(messages) || messages.length === 0) return null
@@ -41,19 +47,17 @@ export function extractTokenUsage(
   const usage = body.usage as Record<string, unknown> | undefined
   if (!usage) return null
 
-  // Anthropic format
+  // Anthropic Messages API format only
   if (typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number') {
     return { input: usage.input_tokens, output: usage.output_tokens }
-  }
-
-  // OpenAI format
-  if (typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
-    return { input: usage.prompt_tokens, output: usage.completion_tokens }
   }
 
   return null
 }
 
+// Only Claude is actively supported. Codex and Gemini are detected for display
+// purposes only — their traffic is forwarded transparently but prompt extraction
+// and status detection will not work until format adapters are added.
 export function detectAgentType(req: Partial<IncomingMessage>): AgentType {
   const ua = (req.headers?.['user-agent'] ?? '').toLowerCase()
   if (ua.includes('claude')) return 'claude'
