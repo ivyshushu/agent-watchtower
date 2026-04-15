@@ -147,6 +147,19 @@ This codebase enforces TDD strictly:
 - 80% minimum test coverage enforced in CI
 - Tests live alongside source in `src/` or in a parallel `tests/` directory
 
+## Post-Task Quality Gate
+
+After completing each task, run these checks before committing:
+
+```bash
+npm run build        # TypeScript must compile with zero errors
+npm test             # All tests must pass
+npm run test:coverage  # Coverage must stay at or above 80%
+npm run lint         # Zero lint errors
+```
+
+All four must be green. Do not commit if any check fails.
+
 ## Build Phases
 
 Implement in order, committing after each phase is green:
