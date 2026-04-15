@@ -18,5 +18,6 @@ module.exports = {
     }
   },
   coverageReporters: ['text', 'lcov'],
-  moduleFileExtensions: ['ts', 'js', 'json']
+  moduleFileExtensions: ['ts', 'js', 'json'],
+  forceExit: true
 }
