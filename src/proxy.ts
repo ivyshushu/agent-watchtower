@@ -1,11 +1,17 @@
 import http from 'http'
+import { execFile } from 'child_process'
+import { Readable, pipeline } from 'stream'
+import { createGunzip, createInflate, createBrotliDecompress } from 'zlib'
 import httpProxy from 'http-proxy'
 import type { IncomingMessage, ServerResponse } from 'http'
+import type { Socket } from 'net'
+import type { Transform } from 'stream'
 import type { AgentType, AgentStatus } from './types'
 import type { SessionStore } from './store'
 
 const NEEDS_INPUT_TIMEOUT_MS = 10_000
 const PROXY_PORT = 7701
+const PID_SESSION_TTL_MS = 30 * 60 * 1000 // 30 min of inactivity
 
 // ---------------------------------------------------------------------------
 // Pure logic — exported for unit tests
@@ -89,6 +95,52 @@ export function classifyLastContent(chunks: Record<string, unknown>[]): LastCont
 }
 
 // ---------------------------------------------------------------------------
+// PID-based session resolution
+// ---------------------------------------------------------------------------
+
+/** Look up the PID of the client process that owns the given source port.
+ *
+ * We filter to ESTABLISHED connections where the local port matches remotePort
+ * (the client side of the connection to our proxy). This excludes the proxy's
+ * own listening socket and server-side entry for the same connection.
+ */
+function lookupPid(remotePort: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'lsof',
+      ['-i', `TCP:${remotePort}`, '-n', '-P', '-F', 'pn', '-s', 'TCP:ESTABLISHED'],
+      { timeout: 2000 },
+      (err, stdout) => {
+        if (err || !stdout) { resolve(null); return }
+        // lsof -F pn outputs interleaved lines: "p<pid>" then "n<addr>"
+        // We want the pid whose address shows :<remotePort>-> (client side, not server side)
+        const lines = stdout.split('\n')
+        let currentPid: number | null = null
+        for (const line of lines) {
+          if (line.startsWith('p')) {
+            currentPid = parseInt(line.slice(1), 10)
+          } else if (line.startsWith('n') && currentPid !== null) {
+            // Client side looks like: [::1]:65379->[::1]:7701
+            // Server side looks like: [::1]:7701->[::1]:65379
+            // Match lines where the LOCAL port (before ->) is remotePort
+            if (new RegExp(`:${remotePort}->`).test(line)) {
+              resolve(currentPid)
+              return
+            }
+          }
+        }
+        resolve(null)
+      }
+    )
+  })
+}
+
+interface PidSessionEntry {
+  sessionId: string
+  lastSeenAt: number
+}
+
+// ---------------------------------------------------------------------------
 // Proxy server
 // ---------------------------------------------------------------------------
 
@@ -96,10 +148,6 @@ interface ProxySession {
   sessionId: string
   chunks: Record<string, unknown>[]
   needsInputTimer: ReturnType<typeof setTimeout> | null
-}
-
-function buildFingerprint(req: IncomingMessage): string {
-  return `${req.headers['user-agent'] ?? 'unknown'}-${req.socket.remotePort ?? 0}`
 }
 
 function collectBody(req: IncomingMessage): Promise<Buffer> {
@@ -120,7 +168,8 @@ function parseJsonSafe(raw: string): Record<string, unknown> {
 }
 
 export function createProxyServer(store: SessionStore, upstreamBase: string): http.Server {
-  const proxy = httpProxy.createProxyServer({ changeOrigin: true, selfHandleResponse: false })
+  // selfHandleResponse: true so we control piping and can intercept SSE chunks
+  const proxy = httpProxy.createProxyServer({ changeOrigin: true, selfHandleResponse: true })
 
   proxy.on('error', (err, _req, res) => {
     const serverRes = res as ServerResponse
@@ -130,12 +179,144 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
     serverRes.end(JSON.stringify({ error: 'proxy error', message: err.message }))
   })
 
+  proxy.on('proxyRes', (proxyRes, req, res) => {
+    const serverRes = res as ServerResponse
+    const incomingReq = req as IncomingMessage & { _watchtowerSessionId?: string }
+
+    const sessionId = incomingReq._watchtowerSessionId
+    const proxySession = sessionId ? activeSessions.get(sessionId) : undefined
+
+    // Build a decompressor if the upstream used content-encoding
+    const encoding = (proxyRes.headers['content-encoding'] ?? '').toLowerCase()
+    let decompress: Transform | null = null
+    if (encoding === 'gzip') decompress = createGunzip()
+    else if (encoding === 'deflate') decompress = createInflate()
+    else if (encoding === 'br') decompress = createBrotliDecompress()
+
+    // Strip content-encoding — we're forwarding decompressed bytes to the client
+    const headers = { ...proxyRes.headers }
+    if (decompress) delete headers['content-encoding']
+    serverRes.writeHead(proxyRes.statusCode ?? 200, headers)
+
+    const onText = (text: string) => {
+      if (!proxySession) return
+      const lines = text.split('\n').filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+      for (const line of lines) {
+        const parsed = parseJsonSafe(line.slice(6))
+        if (Object.keys(parsed).length > 0) proxySession.chunks.push(parsed)
+      }
+    }
+
+    const onEnd = () => {
+      if (!sessionId) { serverRes.end(); return }
+
+      store.patch(sessionId, { lastResponseAt: Date.now() })
+
+      if ((proxyRes.statusCode ?? 200) >= 400) {
+        process.stdout.write(`[proxy] ${sessionId} → error (HTTP ${proxyRes.statusCode})\n`)
+        store.setStatus(sessionId, 'error')
+        activeSessions.delete(sessionId)
+      } else if (proxySession) {
+        const lastType = classifyLastContent(proxySession.chunks)
+        process.stdout.write(`[proxy] ${sessionId} → response done, chunks=${proxySession.chunks.length}, lastType=${lastType}\n`)
+
+        for (const c of proxySession.chunks) {
+          const usage = extractTokenUsage(c)
+          if (usage) {
+            process.stdout.write(`[proxy] ${sessionId} → tokens in=${usage.input} out=${usage.output}\n`)
+            store.patch(sessionId, { tokenUsage: usage })
+            break
+          }
+        }
+
+        proxySession.needsInputTimer = setTimeout(() => {
+          const nextStatus: AgentStatus = lastType === 'tool_use' ? 'needs_input' : 'done'
+          process.stdout.write(`[proxy] ${sessionId} → status=${nextStatus}\n`)
+          store.setStatus(sessionId, nextStatus)
+          activeSessions.delete(sessionId)
+        }, NEEDS_INPUT_TIMEOUT_MS)
+        proxySession.needsInputTimer.unref()
+      }
+
+      serverRes.end()
+    }
+
+    if (decompress) {
+      decompress.on('data', (chunk: Buffer) => {
+        onText(chunk.toString('utf8'))
+        serverRes.write(chunk)
+      })
+      decompress.on('end', onEnd)
+      decompress.on('error', onEnd)
+      pipeline(proxyRes, decompress, () => { /* errors handled above */ })
+    } else {
+      proxyRes.on('data', (chunk: Buffer) => {
+        onText(chunk.toString('utf8'))
+        serverRes.write(chunk)
+      })
+      proxyRes.on('end', onEnd)
+    }
+  })
+
   const activeSessions = new Map<string, ProxySession>()
 
-  const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    const fingerprint = buildFingerprint(req)
-    const sessionId = resolveSessionId(req, fingerprint)
+  // remotePort → pid (invalidated on socket close)
+  const portToPid = new Map<number, number>()
+  // pid → { sessionId, lastSeenAt } (invalidated by TTL)
+  const pidToSession = new Map<number, PidSessionEntry>()
+
+  async function resolveSessionIdForRequest(req: IncomingMessage): Promise<string> {
+    // Priority 1: explicit header
+    const header = req.headers['x-watchtower-session']
+    if (typeof header === 'string' && header.trim()) return header.trim()
+
+    const remotePort = req.socket.remotePort
+    if (!remotePort) return `unknown-${Date.now()}`
+
+    // Evict stale port entry on socket close (one-time listener)
+    if (!portToPid.has(remotePort)) {
+      const socket = req.socket as Socket
+      socket.once('close', () => portToPid.delete(remotePort))
+    }
+
+    // Priority 2: cached port → pid
+    let pid = portToPid.get(remotePort) ?? null
+
+    // Priority 3: lsof lookup
+    if (pid === null) {
+      pid = await lookupPid(remotePort)
+      if (pid !== null) portToPid.set(remotePort, pid)
+    }
+
+    if (pid === null) {
+      // Fallback: user-agent + port (same as before, last resort)
+      return `${req.headers['user-agent'] ?? 'unknown'}-${remotePort}`
+    }
+
+    // Check pid → session cache, evict if TTL expired
     const now = Date.now()
+    const existing = pidToSession.get(pid)
+    if (existing) {
+      if (now - existing.lastSeenAt < PID_SESSION_TTL_MS) {
+        existing.lastSeenAt = now
+        return existing.sessionId
+      }
+      pidToSession.delete(pid)
+    }
+
+    // New session for this pid
+    const ua = (req.headers['user-agent'] ?? 'agent').toLowerCase()
+    const agentPrefix = ua.includes('claude') ? 'claude' : ua.includes('codex') ? 'codex' : ua.includes('gemini') ? 'gemini' : 'agent'
+    const sessionId = `${agentPrefix}-${pid}`
+    pidToSession.set(pid, { sessionId, lastSeenAt: now })
+    return sessionId
+  }
+
+  const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const sessionId = await resolveSessionIdForRequest(req)
+    const now = Date.now()
+
+    process.stdout.write(`[proxy] ${new Date().toISOString()} ${req.method} ${req.url} session=${sessionId}\n`)
 
     // Read and re-inject body so http-proxy can forward it
     const rawBody = await collectBody(req)
@@ -179,62 +360,12 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
     }
     activeSessions.set(sessionId, proxySession)
 
-    // Intercept response to track streaming chunks
-    const originalWrite = res.write.bind(res)
-    const originalEnd = res.end.bind(res)
+    // Attach session ID to request so the proxyRes handler can look it up
+    ;(req as IncomingMessage & { _watchtowerSessionId?: string })._watchtowerSessionId = sessionId
 
-    res.write = function (chunk: unknown, ...args: unknown[]): boolean {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
-      // SSE lines: "data: {...}"
-      const lines = text.split('\n').filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
-      for (const line of lines) {
-        const parsed = parseJsonSafe(line.slice(6))
-        if (Object.keys(parsed).length > 0) {
-          proxySession.chunks.push(parsed)
-        }
-      }
-      return (originalWrite as (...a: unknown[]) => boolean)(chunk, ...args)
-    } as typeof res.write
-
-    res.end = function (chunk?: unknown, ...args: unknown[]): ServerResponse {
-      const responseAt = Date.now()
-      store.patch(sessionId, { lastResponseAt: responseAt })
-
-      // Check for error status
-      if (res.statusCode >= 400) {
-        store.setStatus(sessionId, 'error')
-        activeSessions.delete(sessionId)
-        return (originalEnd as (...a: unknown[]) => ServerResponse)(chunk, ...args)
-      }
-
-      // Classify last content to determine next status
-      const lastType = classifyLastContent(proxySession.chunks)
-
-      // Extract token usage from accumulated chunks
-      for (const c of proxySession.chunks) {
-        const usage = extractTokenUsage(c)
-        if (usage) {
-          store.patch(sessionId, { tokenUsage: usage })
-          break
-        }
-      }
-
-      // Schedule needs_input or done transition
-      proxySession.needsInputTimer = setTimeout(() => {
-        const nextStatus: AgentStatus = lastType === 'tool_use' ? 'needs_input' : 'done'
-        store.setStatus(sessionId, nextStatus)
-        activeSessions.delete(sessionId)
-      }, NEEDS_INPUT_TIMEOUT_MS)
-
-      return (originalEnd as (...a: unknown[]) => ServerResponse)(chunk, ...args)
-    } as typeof res.end
-
-    // Re-inject body into request for forwarding
-    const reqWithBody = Object.assign(req, {
-      _body: rawBody,
-    })
-
-    proxy.web(reqWithBody, res, { target: upstreamBase })
+    // Re-inject the pre-read body as a buffer stream so http-proxy can forward it
+    const bodyStream = Readable.from(rawBody)
+    proxy.web(req, res, { target: upstreamBase, buffer: bodyStream })
   })
 
   return server

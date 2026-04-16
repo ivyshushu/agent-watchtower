@@ -2,14 +2,11 @@
   "name": "agent-watchtower",
   "version": "0.1.0",
   "description": "Browser dashboard for monitoring AI agent sessions via HTTP proxy interception",
-  "main": "dist/server.js",
-  "bin": {
-    "watchtower": "./bin/watchtower"
-  },
+  "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
-    "dev": "ts-node src/server.ts",
-    "start": "node dist/server.js",
+    "dev": "ts-node src/index.ts",
+    "start": "node dist/index.js",
     "test": "jest",
     "test:coverage": "jest --coverage",
     "test:watch": "jest --watch",

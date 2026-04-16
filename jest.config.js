@@ -6,7 +6,8 @@ module.exports = {
   testMatch: ['**/*.test.ts'],
   collectCoverageFrom: [
     'src/**/*.ts',
-    '!src/types.ts'
+    '!src/types.ts',
+    '!src/index.ts'
   ],
   coverageThreshold: {
     global: {

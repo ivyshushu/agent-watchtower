@@ -54,7 +54,7 @@ describe('GitPoller', () => {
 
     const session = await waitForGit('s1')
     expect(session.git).not.toBeNull()
-    expect(session.git?.repoName).toBe('watch-tower')
+    expect(session.git?.repoName).toBe('agent-watchtower')
     expect(typeof session.git?.branch).toBe('string')
   })
 

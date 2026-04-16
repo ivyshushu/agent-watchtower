@@ -116,12 +116,17 @@ export class GitPoller {
 
   constructor(private readonly store: SessionStore) {}
 
+  isPolling(sessionId: string): boolean {
+    return this.timers.has(sessionId)
+  }
+
   start(sessionId: string, cwd: string): void {
     if (this.timers.has(sessionId)) return
 
     // Poll immediately, then on interval
     void this.poll(sessionId, cwd)
     const timer = setInterval(() => void this.poll(sessionId, cwd), POLL_INTERVAL_MS)
+    timer.unref()
     this.timers.set(sessionId, timer)
   }
 
