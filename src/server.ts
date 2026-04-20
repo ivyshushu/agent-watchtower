@@ -53,6 +53,16 @@ export function createServer(store: SessionStore): express.Application {
     })
   })
 
+  // --- REST: delete a session ---
+  app.delete('/api/sessions/:id', (req: Request, res: Response) => {
+    const removed = store.remove(req.params.id)
+    if (!removed) {
+      res.status(404).json({ error: `session not found: ${req.params.id}` })
+      return
+    }
+    res.json({ ok: true })
+  })
+
   // --- REST: external status push ---
   app.post('/api/status', (req: Request, res: Response) => {
     const { session, status } = req.body as { session?: string; status?: string }

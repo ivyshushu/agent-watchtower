@@ -212,9 +212,15 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
 
       store.patch(sessionId, { lastResponseAt: Date.now() })
 
-      if ((proxyRes.statusCode ?? 200) >= 400) {
-        process.stdout.write(`[proxy] ${sessionId} → error (HTTP ${proxyRes.statusCode})\n`)
-        store.setStatus(sessionId, 'error')
+      // Only treat error status codes as session errors when the request was
+      // to the messages endpoint. Other paths (e.g. /v1/models, health checks)
+      // can 404 on the upstream without meaning the agent session failed.
+      const isMessagesRequest = (req as IncomingMessage).url?.includes('/v1/messages') ?? false
+
+      if (isMessagesRequest && (proxyRes.statusCode ?? 200) >= 400) {
+        const code = proxyRes.statusCode ?? 0
+        process.stdout.write(`[proxy] ${sessionId} → error (HTTP ${code})\n`)
+        store.patch(sessionId, { status: 'error', statusChangedAt: Date.now(), errorCode: code })
         activeSessions.delete(sessionId)
       } else if (proxySession) {
         const lastType = classifyLastContent(proxySession.chunks)
@@ -304,10 +310,19 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
       pidToSession.delete(pid)
     }
 
-    // New session for this pid
+    // New session for this pid — evict any stale session for the same pid first
     const ua = (req.headers['user-agent'] ?? 'agent').toLowerCase()
     const agentPrefix = ua.includes('claude') ? 'claude' : ua.includes('codex') ? 'codex' : ua.includes('gemini') ? 'gemini' : 'agent'
     const sessionId = `${agentPrefix}-${pid}`
+
+    // Remove stale duplicate sessions for this pid (e.g. "agent-<pid>" from an
+    // earlier request before the user-agent was known)
+    for (const entry of pidToSession.values()) {
+      if (entry.sessionId !== sessionId && entry.sessionId.endsWith(`-${pid}`)) {
+        store.remove(entry.sessionId)
+      }
+    }
+
     pidToSession.set(pid, { sessionId, lastSeenAt: now })
     return sessionId
   }
@@ -316,17 +331,22 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
     const sessionId = await resolveSessionIdForRequest(req)
     const now = Date.now()
 
-    process.stdout.write(`[proxy] ${new Date().toISOString()} ${req.method} ${req.url} session=${sessionId}\n`)
+    process.stdout.write(`[proxy] ${new Date().toISOString()} ${req.method} ${req.url} session=${sessionId} ua=${req.headers['user-agent'] ?? 'none'}\n`)
 
     // Read and re-inject body so http-proxy can forward it
     const rawBody = await collectBody(req)
     const body = parseJsonSafe(rawBody.toString('utf8'))
+
+    // Extract PID from session ID (format: "<agent>-<pid>")
+    const pidMatch = sessionId.match(/-(\d+)$/)
+    const pid = pidMatch ? parseInt(pidMatch[1], 10) : null
 
     // Ensure session exists in store
     if (!store.get(sessionId)) {
       store.upsert({
         id: sessionId,
         name: sessionId,
+        pid,
         agent: detectAgentType(req),
         status: 'working',
         latestPrompt: null,

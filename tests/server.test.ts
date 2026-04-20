@@ -9,6 +9,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
   return {
     id: 'test-id',
     name: 'test-session',
+    pid: null,
     agent: 'claude',
     status: 'working',
     latestPrompt: 'Fix the bug',

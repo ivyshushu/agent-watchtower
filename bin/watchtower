@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# watchtower run <agent> [agent-args...]
+# Launches an AI agent through the Watchtower proxy and sets the terminal
+# tab title to the agent's PID so it maps directly to the dashboard card.
+#
+# Usage:
+#   watchtower run claude
+#   watchtower run claude --resume
+#   watchtower run codex
+#   watchtower run gemini
+
+set -euo pipefail
+
+WATCHTOWER_PROXY="${WATCHTOWER_PROXY:-http://localhost:7701}"
+
+if [ $# -lt 2 ] || [ "$1" != "run" ]; then
+  echo "Usage: watchtower run <agent> [agent-args...]" >&2
+  exit 1
+fi
+
+shift  # consume "run"
+AGENT="$1"
+shift  # remaining args forwarded to agent
+
+# $$ is this shell's PID. exec below replaces this shell with the agent
+# in-place, so the agent inherits the same PID.
+AGENT_PID=$$
+TITLE="\xf0\x9f\x94\xad [$AGENT_PID] $AGENT"
+
+# Persistently reassert the tab title every second.
+# Claude Code sets its own title on startup and periodically — we out-repeat it.
+# The loop exits automatically when the agent process is gone.
+(
+  while kill -0 "$AGENT_PID" 2>/dev/null; do
+    printf "\033]0;$TITLE\007" > /dev/tty
+    sleep 1
+  done
+) &
+TITLE_LOOP_PID=$!
+
+# Clean up the title loop if this script exits for any reason before exec.
+trap 'kill "$TITLE_LOOP_PID" 2>/dev/null' EXIT
+
+# Disarm the trap before exec so the title loop is NOT killed on shell exit.
+# The loop will self-terminate once kill -0 stops finding the process.
+trap - EXIT
+
+# exec replaces this shell with the agent (same PID = $$).
+exec env ANTHROPIC_BASE_URL="$WATCHTOWER_PROXY" "$AGENT" "$@"

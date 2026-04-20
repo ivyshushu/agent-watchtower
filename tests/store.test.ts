@@ -6,6 +6,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
   return {
     id: 'test-id',
     name: 'test-session',
+    pid: null,
     agent: 'claude',
     status: 'working',
     latestPrompt: null,
@@ -171,6 +172,38 @@ describe('SessionStore', () => {
         done()
       })
       store.setStatus('test-id', 'error')
+    })
+  })
+
+  // --- evictStale ---
+
+  describe('evictStale', () => {
+    it('removes done sessions older than ttl and emits remove', (done) => {
+      store.upsert(makeSession({ id: 'old-done', status: 'done', statusChangedAt: Date.now() - 2000 }))
+      store.on('remove', (id: string) => {
+        expect(id).toBe('old-done')
+        expect(store.get('old-done')).toBeUndefined()
+        done()
+      })
+      store.evictStale(1000)
+    })
+
+    it('removes error sessions older than ttl', () => {
+      store.upsert(makeSession({ id: 'old-error', status: 'error', statusChangedAt: Date.now() - 2000 }))
+      store.evictStale(1000)
+      expect(store.get('old-error')).toBeUndefined()
+    })
+
+    it('keeps sessions younger than ttl', () => {
+      store.upsert(makeSession({ id: 'fresh', status: 'done', statusChangedAt: Date.now() }))
+      store.evictStale(1000)
+      expect(store.get('fresh')).toBeDefined()
+    })
+
+    it('keeps working and needs_input sessions regardless of age', () => {
+      store.upsert(makeSession({ id: 'active', status: 'working', statusChangedAt: 0 }))
+      store.evictStale(1000)
+      expect(store.get('active')).toBeDefined()
     })
   })
 

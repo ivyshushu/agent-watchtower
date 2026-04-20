@@ -5,6 +5,7 @@ describe('types', () => {
     const session: Session = {
       id: 'abc123',
       name: 'test-session',
+      pid: 12345,
       agent: 'claude',
       status: 'working',
       latestPrompt: 'Fix the bug',

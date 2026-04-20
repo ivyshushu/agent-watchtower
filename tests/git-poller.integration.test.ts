@@ -9,6 +9,7 @@ function makeSession(id: string): Session {
   return {
     id,
     name: id,
+    pid: null,
     agent: 'claude',
     status: 'working',
     latestPrompt: null,

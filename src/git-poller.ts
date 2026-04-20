@@ -3,6 +3,23 @@ import path from 'path'
 import type { GitContext } from './types'
 import type { SessionStore } from './store'
 
+/** Look up the current working directory of a process by PID via lsof. */
+export function lookupCwd(pid: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'lsof',
+      ['-a', '-d', 'cwd', '-p', String(pid), '-F', 'n'],
+      { timeout: 2000 },
+      (err, stdout) => {
+        if (err || !stdout) { resolve(null); return }
+        // Output: "p<pid>\nfcwd\nn<path>"
+        const match = stdout.match(/^n(.+)$/m)
+        resolve(match ? match[1].trim() : null)
+      }
+    )
+  })
+}
+
 const POLL_INTERVAL_MS = 10_000
 
 // ---------------------------------------------------------------------------

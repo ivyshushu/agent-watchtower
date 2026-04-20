@@ -38,4 +38,17 @@ export class SessionStore extends EventEmitter {
   setStatus(id: string, status: AgentStatus): boolean {
     return this.patch(id, { status, statusChangedAt: Date.now() })
   }
+
+  /** Remove sessions that have been in a terminal state longer than ttlMs. */
+  evictStale(ttlMs: number): void {
+    const cutoff = Date.now() - ttlMs
+    for (const [id, session] of this.sessions) {
+      if (
+        (session.status === 'done' || session.status === 'error') &&
+        session.statusChangedAt < cutoff
+      ) {
+        this.remove(id)
+      }
+    }
+  }
 }

@@ -7,205 +7,615 @@
   <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <style>
-    @keyframes pulse-ring {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.4; }
-    }
-    .pulse { animation: pulse-ring 1.5s ease-in-out infinite; }
-  </style>
 </head>
-<body class="bg-gray-950 text-gray-100 min-h-screen font-mono">
+<body style="margin:0;padding:0;background:#0C0C0E">
 <div id="root"></div>
 <script type="text/babel">
-const { useState, useEffect, useCallback } = React;
+const { useState, useEffect, useRef, useCallback } = React;
 
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const AGENT_TYPES = {
+  claude:  { name: 'Claude Code', color: '#E87B35', icon: '◈' },
+  codex:   { name: 'Codex',       color: '#10B981', icon: '◉' },
+  gemini:  { name: 'Gemini CLI',  color: '#6366F1', icon: '◆' },
+  unknown: { name: 'Unknown',     color: '#6B7280', icon: '·' },
+};
+
+// Real API emits 4 statuses: working / needs_input / done / error
 const STATUS_CONFIG = {
-  working:     { label: 'working',     color: 'bg-blue-500',   text: 'text-blue-400',  pulse: false },
-  needs_input: { label: 'needs input', color: 'bg-red-500',    text: 'text-red-400',   pulse: true  },
-  error:       { label: 'error',       color: 'bg-red-700',    text: 'text-red-300',   pulse: false },
-  done:        { label: 'done',        color: 'bg-green-600',  text: 'text-green-400', pulse: false },
+  working:     { label: 'Working',     color: '#3B82F6', bg: 'rgba(59,130,246,0.12)',  pulse: false },
+  needs_input: { label: 'Needs Input', color: '#EF4444', bg: 'rgba(239,68,68,0.15)',   pulse: true  },
+  error:       { label: 'Error',       color: '#EF4444', bg: 'rgba(239,68,68,0.12)',   pulse: true  },
+  done:        { label: 'Done',        color: '#10B981', bg: 'rgba(16,185,129,0.12)',  pulse: false },
 };
 
-const AGENT_ICONS = {
-  claude:  '◆',
-  codex:   '○',
-  gemini:  '◇',
-  unknown: '·',
-};
+const WORKTREE_COLORS = [
+  { color: '#F472B6', bg: 'rgba(244,114,182,0.12)' },
+  { color: '#34D399', bg: 'rgba(52,211,153,0.12)'  },
+  { color: '#60A5FA', bg: 'rgba(96,165,250,0.12)'  },
+  { color: '#FBBF24', bg: 'rgba(251,191,36,0.12)'  },
+  { color: '#A78BFA', bg: 'rgba(167,139,250,0.12)' },
+  { color: '#FB923C', bg: 'rgba(251,146,60,0.12)'  },
+];
 
-// Stable color per worktree short name
-function worktreeColor(name) {
-  const palette = [
-    'bg-purple-800 text-purple-200',
-    'bg-yellow-800 text-yellow-200',
-    'bg-cyan-800 text-cyan-200',
-    'bg-orange-800 text-orange-200',
-    'bg-pink-800 text-pink-200',
-    'bg-teal-800 text-teal-200',
-  ];
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function getWorktreeColor(path) {
+  if (!path) return null;
   let hash = 0;
-  for (const c of name) hash = (hash * 31 + c.charCodeAt(0)) & 0xffff;
-  return palette[hash % palette.length];
+  for (let i = 0; i < path.length; i++) hash = ((hash << 5) - hash + path.charCodeAt(i)) | 0;
+  return WORKTREE_COLORS[Math.abs(hash) % WORKTREE_COLORS.length];
 }
 
-function elapsed(ts) {
-  const s = Math.floor((Date.now() - ts) / 1000);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h`;
+function formatDuration(seconds) {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
+
+function formatTokens(n) {
+  if (!n && n !== 0) return '0';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(n);
+}
+
+function sessionDuration(session, now) {
+  return Math.floor((now - session.startedAt) / 1000);
+}
+
+function timeInState(session, now) {
+  return Math.floor((now - session.statusChangedAt) / 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Components
+// ---------------------------------------------------------------------------
 
 function StatusBadge({ status }) {
-  const cfg = STATUS_CONFIG[status] ?? STATUS_CONFIG.done;
+  const cfg = STATUS_CONFIG[status] ?? STATUS_CONFIG.working;
   return (
-    <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-semibold uppercase tracking-wide ${cfg.pulse ? 'pulse' : ''}`}>
-      <span className={`w-2 h-2 rounded-full ${cfg.color}`} />
-      <span className={cfg.text}>{cfg.label}</span>
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', gap: 6,
+      padding: '3px 10px', borderRadius: 20, fontSize: 11, fontWeight: 600,
+      letterSpacing: '0.03em', color: cfg.color, background: cfg.bg,
+      textTransform: 'uppercase',
+    }}>
+      {cfg.pulse && (
+        <span style={{
+          width: 6, height: 6, borderRadius: '50%', background: cfg.color,
+          animation: 'pulse-dot 1.5s ease-in-out infinite',
+        }} />
+      )}
+      {cfg.label}
     </span>
   );
 }
 
-function SessionCard({ session }) {
-  const cfg = STATUS_CONFIG[session.status] ?? STATUS_CONFIG.done;
-  const borderClass = session.status === 'needs_input'
-    ? 'border-red-500'
-    : session.status === 'error'
-    ? 'border-red-800'
-    : 'border-gray-700';
+function AgentIcon({ agent }) {
+  const a = AGENT_TYPES[agent] ?? AGENT_TYPES.unknown;
+  return (
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      width: 28, height: 28, borderRadius: 6,
+      background: a.color + '18', color: a.color,
+      fontSize: 14, fontWeight: 700, flexShrink: 0,
+    }} title={a.name}>
+      {a.icon}
+    </span>
+  );
+}
+
+function WorktreeBadge({ worktree }) {
+  if (!worktree) {
+    return (
+      <span style={{
+        display: 'inline-flex', alignItems: 'center', gap: 4,
+        padding: '1px 8px', borderRadius: 4,
+        border: '1px solid rgba(255,255,255,0.08)',
+        background: 'rgba(255,255,255,0.03)',
+        color: 'rgba(255,255,255,0.35)',
+        fontSize: 10, fontWeight: 500, fontFamily: 'monospace',
+      }}>
+        main tree
+      </span>
+    );
+  }
+  const wt = getWorktreeColor(worktree.path);
+  return (
+    <span style={{
+      display: 'inline-flex', alignItems: 'center', gap: 4,
+      padding: '1px 8px', borderRadius: 4,
+      border: `1px solid ${wt.color}30`, background: wt.bg, color: wt.color,
+      fontSize: 10, fontWeight: 600, fontFamily: 'monospace', letterSpacing: '0.02em',
+    }} title={`Worktree: ${worktree.path}`}>
+      <svg width="10" height="10" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+        <path d="M8 1v5M8 6L4 10M8 6l4 4M4 10v3M12 10v3M8 6v7"
+          stroke={wt.color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+      </svg>
+      {worktree.shortName}
+    </span>
+  );
+}
+
+function SessionCard({ session, isExpanded, onToggle, onFocus, onDelete, now }) {
+  const statusCfg = STATUS_CONFIG[session.status] ?? STATUS_CONFIG.working;
+  const agentCfg  = AGENT_TYPES[session.agent]   ?? AGENT_TYPES.unknown;
+  const needsAttention = session.status === 'needs_input' || session.status === 'error';
+  const duration = sessionDuration(session, now);
+  const inState  = timeInState(session, now);
 
   return (
-    <div className={`border ${borderClass} rounded-lg p-4 bg-gray-900 flex flex-col gap-2`}>
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <span className="text-gray-400 text-sm">{AGENT_ICONS[session.agent] ?? '·'}</span>
-          <span className="font-semibold text-sm truncate max-w-[160px]" title={session.name}>
-            {session.name}
-          </span>
-          {session.git?.worktree && (
-            <span className={`text-xs px-1.5 py-0.5 rounded ${worktreeColor(session.git.worktree.shortName)}`}>
-              {session.git.worktree.shortName}
-            </span>
-          )}
+    <div
+      onClick={onToggle}
+      style={{
+        background: needsAttention ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)',
+        border: `1px solid ${needsAttention ? statusCfg.color + '40' : 'rgba(255,255,255,0.06)'}`,
+        borderRadius: 12, padding: 16, cursor: 'pointer',
+        transition: 'all 0.2s ease', position: 'relative', overflow: 'hidden',
+      }}
+      onMouseEnter={(e) => {
+        e.currentTarget.style.background = 'rgba(255,255,255,0.07)';
+        e.currentTarget.style.borderColor = needsAttention ? statusCfg.color + '60' : 'rgba(255,255,255,0.12)';
+      }}
+      onMouseLeave={(e) => {
+        e.currentTarget.style.background = needsAttention ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)';
+        e.currentTarget.style.borderColor = needsAttention ? statusCfg.color + '40' : 'rgba(255,255,255,0.06)';
+      }}
+    >
+      {/* Attention shimmer bar */}
+      {needsAttention && (
+        <div style={{
+          position: 'absolute', top: 0, left: 0, right: 0, height: 2,
+          background: statusCfg.color,
+          animation: 'shimmer 2s ease-in-out infinite',
+        }} />
+      )}
+
+      {/* Header: agent icon + name + status badge */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <AgentIcon agent={session.agent} />
+          <div>
+            <div style={{
+              fontWeight: 600, fontSize: 14, color: 'rgba(255,255,255,0.92)',
+              fontFamily: 'monospace',
+            }}>
+              {session.git?.repoName
+                ? `${session.git.repoName}${session.git.branch ? `/${session.git.branch}` : ''}`
+                : session.name}
+            </div>
+            <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.4)', marginTop: 2, display: 'flex', alignItems: 'center', gap: 6 }}>
+              {agentCfg.name} · {formatDuration(duration)}
+              {session.pid && (
+                <span style={{
+                  padding: '0px 5px', borderRadius: 3,
+                  border: '1px solid rgba(255,255,255,0.1)',
+                  background: 'rgba(255,255,255,0.04)',
+                  color: 'rgba(255,255,255,0.3)',
+                  fontSize: 10, fontFamily: 'monospace',
+                }} title="Process ID — use to find this session in iTerm">
+                  pid {session.pid}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
         <StatusBadge status={session.status} />
       </div>
 
-      {/* Git context */}
+      {/* Git row: branch + worktree */}
       {session.git && (
-        <div className="text-xs text-gray-500 flex gap-2 flex-wrap">
-          <span>{session.git.repoName}</span>
-          <span className="text-gray-600">·</span>
-          <span>{session.git.branch}</span>
+        <div style={{
+          display: 'flex', gap: 8, fontSize: 11, color: 'rgba(255,255,255,0.4)',
+          marginBottom: 8, flexWrap: 'wrap', alignItems: 'center',
+        }}>
+          {session.git.branch && (
+            <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <span style={{ opacity: 0.6 }}>⎇</span> {session.git.branch}
+            </span>
+          )}
+          <WorktreeBadge worktree={session.git.worktree} />
         </div>
       )}
 
       {/* Latest prompt */}
       {session.latestPrompt && (
-        <p className="text-xs text-gray-400 line-clamp-2 leading-relaxed border-l-2 border-gray-700 pl-2">
+        <div style={{
+          fontSize: 12, color: 'rgba(255,255,255,0.55)', marginBottom: 10,
+          lineHeight: 1.4, fontStyle: 'italic',
+          padding: '6px 10px',
+          borderLeft: `2px solid ${agentCfg.color}40`,
+          background: 'rgba(255,255,255,0.015)',
+          borderRadius: '0 4px 4px 0',
+          overflow: 'hidden',
+          textOverflow: isExpanded ? 'clip' : 'ellipsis',
+          whiteSpace: isExpanded ? 'normal' : 'nowrap',
+        }}>
+          <span style={{
+            fontSize: 10, color: 'rgba(255,255,255,0.3)', fontStyle: 'normal',
+            fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', marginRight: 6,
+          }}>prompt</span>
           {session.latestPrompt}
-        </p>
+        </div>
       )}
 
-      {/* Error message */}
-      {session.errorMessage && (
-        <p className="text-xs text-red-400">{session.errorMessage}</p>
+      {/* Error code + message */}
+      {(session.errorCode || session.errorMessage) && (
+        <div style={{
+          fontSize: 12, color: '#EF4444', marginBottom: 10,
+          padding: '6px 10px', background: 'rgba(239,68,68,0.08)',
+          borderRadius: 4, borderLeft: '2px solid #EF4444',
+          display: 'flex', alignItems: 'baseline', gap: 8,
+        }}>
+          {session.errorCode && (
+            <span style={{ fontFamily: 'monospace', fontWeight: 700, flexShrink: 0 }}>
+              HTTP {session.errorCode}
+            </span>
+          )}
+          {session.errorMessage && <span>{session.errorMessage}</span>}
+        </div>
       )}
 
-      {/* Footer */}
-      <div className="flex items-center justify-between text-xs text-gray-600 mt-1">
-        <span>{elapsed(session.statusChangedAt)} in state</span>
+      {/* Stale warning: PID alive but working directory changed */}
+      {session.stale && (
+        <div style={{
+          fontSize: 12, color: '#F59E0B', marginBottom: 10,
+          padding: '6px 10px', background: 'rgba(245,158,11,0.08)',
+          borderRadius: 4, borderLeft: '2px solid #F59E0B',
+        }}>
+          Working directory changed — session may be stale
+        </div>
+      )}
+
+      {/* Footer: time in state + tokens */}
+      <div style={{
+        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+        marginTop: 8, fontSize: 11, color: 'rgba(255,255,255,0.3)',
+      }}>
+        <span>{formatDuration(inState)} in state</span>
         {session.tokenUsage && (
-          <span>{session.tokenUsage.input}↑ {session.tokenUsage.output}↓ tokens</span>
+          <span style={{ fontFamily: 'monospace' }}>
+            {formatTokens(session.tokenUsage.input)}↑ {formatTokens(session.tokenUsage.output)}↓
+          </span>
         )}
       </div>
+
+      {/* Expanded actions */}
+      {isExpanded && (
+        <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            onClick={(e) => { e.stopPropagation(); onFocus(session.id); }}
+            style={{
+              padding: '6px 14px', borderRadius: 6,
+              border: '1px solid rgba(255,255,255,0.15)',
+              background: 'rgba(255,255,255,0.06)',
+              color: 'rgba(255,255,255,0.8)',
+              fontSize: 12, fontWeight: 500, cursor: 'pointer', transition: 'all 0.15s',
+            }}
+            onMouseEnter={(e) => { e.currentTarget.style.background = 'rgba(255,255,255,0.12)'; }}
+            onMouseLeave={(e) => { e.currentTarget.style.background = 'rgba(255,255,255,0.06)'; }}
+          >
+            Focus in Terminal ↗
+          </button>
+          <button
+            onClick={(e) => { e.stopPropagation(); onDelete(session.id); }}
+            style={{
+              padding: '6px 14px', borderRadius: 6,
+              border: '1px solid rgba(239,68,68,0.3)',
+              background: 'rgba(239,68,68,0.06)',
+              color: '#EF4444',
+              fontSize: 12, fontWeight: 500, cursor: 'pointer', transition: 'all 0.15s',
+            }}
+            onMouseEnter={(e) => { e.currentTarget.style.background = 'rgba(239,68,68,0.15)'; }}
+            onMouseLeave={(e) => { e.currentTarget.style.background = 'rgba(239,68,68,0.06)'; }}
+          >
+            Remove Session
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
-function App() {
-  const [sessions, setSessions] = useState([]);
-  const [connected, setConnected] = useState(false);
+function StatsBar({ sessions }) {
+  const counts = {};
+  sessions.forEach((s) => { counts[s.status] = (counts[s.status] || 0) + 1; });
+  const active = sessions.filter((s) => s.status !== 'done').length;
+  const worktreeCount = sessions.filter((s) => s.git?.worktree).length;
+  const repos = new Set(sessions.map((s) => s.git?.repoName).filter(Boolean)).size;
 
-  // Load initial sessions
+  return (
+    <div style={{
+      display: 'flex', gap: 16, padding: '12px 0',
+      borderBottom: '1px solid rgba(255,255,255,0.06)',
+      marginBottom: 20, flexWrap: 'wrap',
+    }}>
+      <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.5)', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontSize: 20, fontWeight: 700, color: 'rgba(255,255,255,0.9)' }}>{sessions.length}</span>
+        sessions
+      </div>
+      <div style={{ width: 1, background: 'rgba(255,255,255,0.08)' }} />
+      <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.5)', display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontSize: 20, fontWeight: 700, color: '#3B82F6' }}>{active}</span>
+        active
+      </div>
+      {repos > 0 && (
+        <>
+          <div style={{ width: 1, background: 'rgba(255,255,255,0.08)' }} />
+          <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.45)', display: 'flex', alignItems: 'center', gap: 6 }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style={{ opacity: 0.6 }}>
+              <path d="M8 1v5M8 6L4 10M8 6l4 4M4 10v3M12 10v3M8 6v7"
+                stroke="rgba(255,255,255,0.5)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+            {worktreeCount} worktree{worktreeCount !== 1 ? 's' : ''} · {repos} repo{repos !== 1 ? 's' : ''}
+          </div>
+        </>
+      )}
+      <div style={{ width: 1, background: 'rgba(255,255,255,0.08)' }} />
+      {Object.entries(counts).map(([status, count]) => (
+        <div key={status} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+          <span style={{
+            width: 7, height: 7, borderRadius: '50%',
+            background: STATUS_CONFIG[status]?.color || '#6B7280',
+          }} />
+          <span style={{ color: 'rgba(255,255,255,0.45)' }}>
+            {count} {STATUS_CONFIG[status]?.label?.toLowerCase()}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function FilterTabs({ filter, setFilter, sessions }) {
+  const tabs = [
+    { key: 'all',       label: 'All' },
+    { key: 'attention', label: '⚠ Needs Attention' },
+    { key: 'claude',    label: '◈ Claude' },
+    { key: 'codex',     label: '◉ Codex' },
+    { key: 'gemini',    label: '◆ Gemini' },
+  ];
+  return (
+    <div style={{ display: 'flex', gap: 4, marginBottom: 20, flexWrap: 'wrap' }}>
+      {tabs.map((t) => (
+        <button key={t.key} onClick={() => setFilter(t.key)} style={{
+          padding: '5px 12px', borderRadius: 6,
+          border: filter === t.key ? '1px solid rgba(255,255,255,0.2)' : '1px solid transparent',
+          background: filter === t.key ? 'rgba(255,255,255,0.08)' : 'transparent',
+          color: filter === t.key ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.4)',
+          fontSize: 12, fontWeight: 500, cursor: 'pointer', transition: 'all 0.15s',
+        }}>
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
+function App() {
+  const [sessions, setSessions]   = useState([]);
+  const [connected, setConnected] = useState(false);
+  const [expandedId, setExpandedId] = useState(null);
+  const [filter, setFilter]       = useState('all');
+  const [now, setNow]             = useState(Date.now());
+  const reconnectTimer            = useRef(null);
+  const backoffRef                = useRef(1000);
+
+  // Tick every second for live elapsed timers
   useEffect(() => {
-    fetch('/api/sessions')
-      .then(r => r.json())
-      .then(setSessions)
-      .catch(() => {});
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
   }, []);
 
-  // Subscribe to SSE updates
+  // Dynamic page title
   useEffect(() => {
+    const n = sessions.filter((s) => s.status === 'needs_input').length;
+    document.title = n > 0 ? `(${n}) Agent Watchtower` : 'Agent Watchtower';
+  }, [sessions]);
+
+  // SSE with exponential backoff reconnect
+  const connect = useCallback(() => {
+    // Load current sessions on (re)connect
+    fetch('/api/sessions')
+      .then((r) => r.json())
+      .then((data) => setSessions(data))
+      .catch(() => {});
+
     const es = new EventSource('/api/events');
-    es.addEventListener('connected', () => setConnected(true));
+
+    es.addEventListener('connected', () => {
+      setConnected(true);
+      backoffRef.current = 1000; // reset backoff on successful connect
+    });
+
     es.addEventListener('update', (e) => {
       const updated = JSON.parse(e.data);
-      setSessions(prev => {
-        const idx = prev.findIndex(s => s.id === updated.id);
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === updated.id);
         if (idx === -1) return [...prev, updated];
-        return prev.map((s, i) => i === idx ? updated : s);
+        return prev.map((s, i) => (i === idx ? updated : s));
       });
-      // Desktop notification for needs_input
-      if (updated.status === 'needs_input' && Notification.permission === 'granted') {
+      // Desktop notification on needs_input
+      if (updated.status === 'needs_input' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification(`Agent needs input — ${updated.name}`, {
           body: updated.latestPrompt ?? '',
           tag: updated.id,
         });
       }
     });
+
     es.addEventListener('remove', (e) => {
       const { id } = JSON.parse(e.data);
-      setSessions(prev => prev.filter(s => s.id !== id));
+      setSessions((prev) => prev.filter((s) => s.id !== id));
     });
-    es.onerror = () => setConnected(false);
-    return () => es.close();
+
+    es.onerror = () => {
+      setConnected(false);
+      es.close();
+      reconnectTimer.current = setTimeout(() => {
+        backoffRef.current = Math.min(backoffRef.current * 2, 30000);
+        connect();
+      }, backoffRef.current);
+    };
+
+    return es;
   }, []);
 
-  // Request notification permission
   useEffect(() => {
+    const es = connect();
+    // Request notification permission
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission();
     }
+    return () => {
+      es.close();
+      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
+    };
+  }, [connect]);
+
+  // Focus session via tmux
+  const handleFocus = useCallback((id) => {
+    fetch(`/api/focus/${encodeURIComponent(id)}`, { method: 'POST' })
+      .catch(() => {});
   }, []);
 
-  // Sort: needs_input + error float to top
-  const sorted = [...sessions].sort((a, b) => {
-    const priority = { needs_input: 0, error: 1, working: 2, done: 3 };
-    return (priority[a.status] ?? 2) - (priority[b.status] ?? 2);
-  });
+  const handleDelete = useCallback((id) => {
+    fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      .catch(() => {});
+    setSessions((prev) => prev.filter((s) => s.id !== id));
+    setExpandedId((prev) => prev === id ? null : prev);
+  }, []);
 
-  const needsAttention = sessions.filter(s => s.status === 'needs_input').length;
+  // Sort + filter
+  const priority = { needs_input: 0, error: 1, working: 2, done: 3 };
+  const sorted = [...sessions].sort((a, b) => (priority[a.status] ?? 2) - (priority[b.status] ?? 2));
+  const filtered = filter === 'all'
+    ? sorted
+    : filter === 'attention'
+    ? sorted.filter((s) => s.status === 'needs_input' || s.status === 'error')
+    : sorted.filter((s) => s.agent === filter);
+
+  const needsAttention = sessions.filter((s) => s.status === 'needs_input').length;
 
   return (
-    <div className="max-w-5xl mx-auto p-6">
-      {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h1 className="text-lg font-bold tracking-tight">Agent Watchtower</h1>
-          <p className="text-xs text-gray-500 mt-0.5">
-            {sessions.length} session{sessions.length !== 1 ? 's' : ''}
-            {needsAttention > 0 && (
-              <span className="ml-2 text-red-400 pulse">· {needsAttention} need{needsAttention !== 1 ? '' : 's'} input</span>
-            )}
-          </p>
-        </div>
-        <span className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-gray-600'}`} title={connected ? 'connected' : 'disconnected'} />
-      </div>
+    <div style={{
+      minHeight: '100vh', background: '#0C0C0E', color: '#fff',
+      fontFamily: "'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500;9..40,600;9..40,700&display=swap');
+        @keyframes pulse-dot {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.4; transform: scale(0.8); }
+        }
+        @keyframes shimmer {
+          0%, 100% { opacity: 0.6; }
+          50% { opacity: 1; }
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
+        button { font-family: inherit; }
+      `}</style>
 
-      {/* Session grid */}
-      {sorted.length === 0 ? (
-        <div className="text-center text-gray-600 mt-20 text-sm">
-          <p>No active sessions.</p>
-          <p className="mt-2 text-xs">Set <code className="text-gray-500">ANTHROPIC_BASE_URL=http://localhost:7701</code> and start an agent.</p>
+      <div style={{ maxWidth: 960, margin: '0 auto', padding: '32px 24px' }}>
+
+        {/* Header */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: '-0.03em', color: 'rgba(255,255,255,0.95)' }}>
+              <span style={{ color: '#E87B35' }}>agent</span>
+              <span style={{ opacity: 0.5 }}>watchtower</span>
+            </div>
+            <div style={{
+              display: 'flex', alignItems: 'center', gap: 5,
+              padding: '3px 8px', borderRadius: 12,
+              background: connected ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)',
+              fontSize: 10, fontWeight: 600,
+              color: connected ? '#10B981' : '#EF4444',
+              textTransform: 'uppercase', letterSpacing: '0.05em',
+            }}>
+              <span style={{ width: 5, height: 5, borderRadius: '50%', background: connected ? '#10B981' : '#EF4444' }} />
+              {connected ? 'Live' : 'Disconnected'}
+            </div>
+            {needsAttention > 0 && (
+              <div style={{
+                padding: '3px 8px', borderRadius: 12,
+                background: 'rgba(239,68,68,0.15)',
+                fontSize: 10, fontWeight: 600, color: '#EF4444',
+                animation: 'pulse-dot 1.5s ease-in-out infinite',
+              }}>
+                {needsAttention} need{needsAttention !== 1 ? 's' : ''} input
+              </div>
+            )}
+          </div>
+          <div style={{ fontSize: 11, color: 'rgba(255,255,255,0.3)', fontFamily: 'monospace' }}>
+            localhost:7700
+          </div>
         </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {sorted.map(s => <SessionCard key={s.id} session={s} />)}
+
+        <StatsBar sessions={sessions} />
+        <FilterTabs filter={filter} setFilter={setFilter} sessions={sessions} />
+
+        {/* Session grid */}
+        {filtered.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: 60, color: 'rgba(255,255,255,0.3)', fontSize: 14 }}>
+            {sessions.length === 0
+              ? <div>
+                  <p>No active sessions.</p>
+                  <p style={{ marginTop: 8, fontSize: 12, fontFamily: 'monospace', color: 'rgba(255,255,255,0.2)' }}>
+                    ANTHROPIC_BASE_URL=http://localhost:7701 claude
+                  </p>
+                </div>
+              : <p>No sessions match this filter.</p>
+            }
+          </div>
+        ) : (
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: filtered.length === 1
+              ? '1fr'
+              : filtered.length <= 4
+              ? 'repeat(2, 1fr)'
+              : 'repeat(auto-fill, minmax(420px, 1fr))',
+            gap: 12,
+          }}>
+            {filtered.map((s) => (
+              <SessionCard
+                key={s.id}
+                session={s}
+                isExpanded={expandedId === s.id}
+                onToggle={() => setExpandedId(expandedId === s.id ? null : s.id)}
+                onFocus={handleFocus}
+                onDelete={handleDelete}
+                now={now}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* Footer */}
+        <div style={{
+          marginTop: 40, padding: '16px 0',
+          borderTop: '1px solid rgba(255,255,255,0.06)',
+          display: 'flex', justifyContent: 'space-between',
+          fontSize: 11, color: 'rgba(255,255,255,0.25)', fontFamily: 'monospace',
+        }}>
+          <span>proxy → localhost:7701 · dashboard → localhost:7700</span>
+          <span>curl -X POST localhost:7700/api/status</span>
         </div>
-      )}
+      </div>
     </div>
   );
 }

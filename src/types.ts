@@ -16,6 +16,7 @@ export interface GitContext {
 export interface Session {
   id: string;
   name: string;
+  pid: number | null;
   agent: AgentType;
   status: AgentStatus;
   latestPrompt: string | null;
@@ -26,6 +27,8 @@ export interface Session {
   lastResponseAt: number;
   tokenUsage?: { input: number; output: number };
   errorMessage?: string;
+  errorCode?: number;
+  stale?: boolean;
 }
 
 export interface StatusPushPayload {
