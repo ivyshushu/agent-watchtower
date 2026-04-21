@@ -2,6 +2,18 @@ export type AgentType = "claude" | "codex" | "gemini" | "unknown";
 
 export type AgentStatus = "working" | "needs_input" | "error" | "done";
 
+export type LastContentType = "text" | "tool_use";
+
+export interface VendorConfig {
+  readonly name: string;
+  readonly agentType: AgentType;
+  readonly upstreamBase: string;
+  readonly isCompletionRequest: (url: string) => boolean;
+  readonly extractUserPrompt: (body: Record<string, unknown>) => string | null;
+  readonly extractTokenUsage: (body: Record<string, unknown>) => { input: number; output: number } | null;
+  readonly classifyLastContent: (chunks: Record<string, unknown>[]) => LastContentType;
+}
+
 export interface GitContext {
   repoRoot: string;
   repoName: string;

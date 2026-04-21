@@ -398,24 +398,33 @@ curl -X POST http://localhost:7700/api/status \
 ## Build Plan
 
 ### Phase 1 — Core MVP (Week 1-2)
-- [ ] Express server with SSE endpoint
-- [ ] API proxy: transparent forwarding, request/response interception
-- [ ] Session tracking by connection identity
-- [ ] User prompt extraction from request body
-- [ ] Status detection: working / needs_input / error / done
-- [ ] Git metadata from process CWD (repo, branch, worktree)
-- [ ] React dashboard: session cards, status badges, prompt display
-- [ ] Worktree tags (color-coded) on cards
-- [ ] Attention priority sorting (needs_input to top)
-- [ ] Browser desktop notifications for needs_input
+- [x] ~~Express server with SSE endpoint~~
+- [x] ~~API proxy: transparent forwarding, request/response interception~~
+- [x] ~~Session tracking by connection identity~~
+- [x] ~~User prompt extraction from request body~~
+- [x] ~~Status detection: working / needs_input / error / done~~
+- [x] ~~Git metadata from process CWD (repo, branch, worktree)~~
+- [x] ~~React dashboard: session cards, status badges, prompt display~~
+- [x] ~~Worktree tags (color-coded) on cards~~
+- [x] ~~Attention priority sorting (needs_input to top)~~
+- [x] ~~Browser desktop notifications for needs_input~~
+
+### Phase 1.5 — Vendor-Agnostic Proxy (Runtime Routing)
+- [ ] `VendorConfig` interface in `types.ts` (name, agentType, upstreamBase, wire-format adapters)
+- [ ] Vendor config registry in `src/vendors.ts` with `resolveVendor()` function
+- [ ] Anthropic adapter: wrap existing `extractUserPrompt`, `extractTokenUsage`, `classifyLastContent`
+- [ ] Per-request upstream routing in proxy (replace startup-time `upstreamBase`)
+- [ ] 421 error response for unrecognised vendors
+- [ ] Unit tests for vendor config and `resolveVendor` (`tests/vendors.test.ts`)
+- [ ] Integration test updates for new `createProxyServer` signature
 
 ### Phase 2 — Polish (Week 3)
-- [ ] `watchtower run <agent>` wrapper with auto env setup + session naming
+- [x] ~~`watchtower run <agent>` wrapper with auto env setup + session naming~~
 - [ ] Expandable cards with full prompt text
 - [ ] Filter tabs: All / Needs Attention / by agent type
 - [ ] Stats bar: sessions, active, worktrees, repos
 - [ ] Audio chime option
-- [ ] Token usage display (from API response)
+- [x] ~~Token usage display (from API response)~~
 - [ ] Session duration timers
 
 ### Phase 3 — History & Persistence (Week 4)
@@ -425,7 +434,9 @@ curl -X POST http://localhost:7700/api/status \
 - [ ] Session summary stats
 
 ### Phase 4 — Extensibility (Week 5+)
-- [ ] POST /api/status for external integrations
+- [x] ~~POST /api/status for external integrations~~
+- [ ] OpenAI vendor adapter (Chat Completions format)
+- [ ] Google/Gemini vendor adapter
 - [ ] Multi-repo grouping with visual headers
 - [ ] LAN-accessible dashboard
 - [ ] Optional tmux integration (focus-to-session)

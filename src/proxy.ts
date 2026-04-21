@@ -6,8 +6,9 @@ import httpProxy from 'http-proxy'
 import type { IncomingMessage, ServerResponse } from 'http'
 import type { Socket } from 'net'
 import type { Transform } from 'stream'
-import type { AgentType, AgentStatus } from './types'
+import type { AgentType, AgentStatus, VendorConfig } from './types'
 import type { SessionStore } from './store'
+import { resolveVendor, VENDOR_REGISTRY } from './vendors'
 
 const NEEDS_INPUT_TIMEOUT_MS = 10_000
 const PROXY_PORT = 7701
@@ -167,7 +168,12 @@ function parseJsonSafe(raw: string): Record<string, unknown> {
   }
 }
 
-export function createProxyServer(store: SessionStore, upstreamBase: string): http.Server {
+export interface ProxyServerOptions {
+  vendorOverrides?: ReadonlyArray<VendorConfig>
+}
+
+export function createProxyServer(store: SessionStore, options?: ProxyServerOptions): http.Server {
+  const vendorRegistry = options?.vendorOverrides ?? VENDOR_REGISTRY
   // selfHandleResponse: true so we control piping and can intercept SSE chunks
   const proxy = httpProxy.createProxyServer({ changeOrigin: true, selfHandleResponse: true })
 
@@ -181,7 +187,7 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
 
   proxy.on('proxyRes', (proxyRes, req, res) => {
     const serverRes = res as ServerResponse
-    const incomingReq = req as IncomingMessage & { _watchtowerSessionId?: string }
+    const incomingReq = req as IncomingMessage & { _watchtowerSessionId?: string; _watchtowerVendor?: VendorConfig }
 
     const sessionId = incomingReq._watchtowerSessionId
     const proxySession = sessionId ? activeSessions.get(sessionId) : undefined
@@ -213,21 +219,22 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
       store.patch(sessionId, { lastResponseAt: Date.now() })
 
       // Only treat error status codes as session errors when the request was
-      // to the messages endpoint. Other paths (e.g. /v1/models, health checks)
+      // to a completion endpoint. Other paths (e.g. /v1/models, health checks)
       // can 404 on the upstream without meaning the agent session failed.
-      const isMessagesRequest = (req as IncomingMessage).url?.includes('/v1/messages') ?? false
+      const vendor = incomingReq._watchtowerVendor
+      const isCompletionReq = vendor?.isCompletionRequest(incomingReq.url ?? '') ?? false
 
-      if (isMessagesRequest && (proxyRes.statusCode ?? 200) >= 400) {
+      if (isCompletionReq && (proxyRes.statusCode ?? 200) >= 400) {
         const code = proxyRes.statusCode ?? 0
         process.stdout.write(`[proxy] ${sessionId} → error (HTTP ${code})\n`)
         store.patch(sessionId, { status: 'error', statusChangedAt: Date.now(), errorCode: code })
         activeSessions.delete(sessionId)
       } else if (proxySession) {
-        const lastType = classifyLastContent(proxySession.chunks)
+        const lastType = vendor ? vendor.classifyLastContent(proxySession.chunks) : classifyLastContent(proxySession.chunks)
         process.stdout.write(`[proxy] ${sessionId} → response done, chunks=${proxySession.chunks.length}, lastType=${lastType}\n`)
 
         for (const c of proxySession.chunks) {
-          const usage = extractTokenUsage(c)
+          const usage = vendor ? vendor.extractTokenUsage(c) : extractTokenUsage(c)
           if (usage) {
             process.stdout.write(`[proxy] ${sessionId} → tokens in=${usage.input} out=${usage.output}\n`)
             store.patch(sessionId, { tokenUsage: usage })
@@ -328,10 +335,22 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
   }
 
   const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    // Resolve vendor from request headers — determines upstream target and wire format
+    const vendor = resolveVendor(req, vendorRegistry)
+    if (!vendor) {
+      res.writeHead(421, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        error: 'unknown_vendor',
+        message: 'Cannot determine upstream API from request headers. Set User-Agent to include a known agent identifier, or add X-Watchtower-Vendor header.',
+        supported_vendors: vendorRegistry.map((v) => v.name),
+      }))
+      return
+    }
+
     const sessionId = await resolveSessionIdForRequest(req)
     const now = Date.now()
 
-    process.stdout.write(`[proxy] ${new Date().toISOString()} ${req.method} ${req.url} session=${sessionId} ua=${req.headers['user-agent'] ?? 'none'}\n`)
+    process.stdout.write(`[proxy] ${new Date().toISOString()} ${req.method} ${req.url} session=${sessionId} vendor=${vendor.name} ua=${req.headers['user-agent'] ?? 'none'}\n`)
 
     // Read and re-inject body so http-proxy can forward it
     const rawBody = await collectBody(req)
@@ -347,7 +366,7 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
         id: sessionId,
         name: sessionId,
         pid,
-        agent: detectAgentType(req),
+        agent: vendor.agentType,
         status: 'working',
         latestPrompt: null,
         git: null,
@@ -361,8 +380,8 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
       store.setStatus(sessionId, 'working')
     }
 
-    // Extract and store latest user prompt
-    const prompt = extractUserPrompt(body)
+    // Extract and store latest user prompt using vendor-specific format
+    const prompt = vendor.extractUserPrompt(body)
     if (prompt) {
       store.patch(sessionId, { latestPrompt: prompt })
     }
@@ -380,19 +399,21 @@ export function createProxyServer(store: SessionStore, upstreamBase: string): ht
     }
     activeSessions.set(sessionId, proxySession)
 
-    // Attach session ID to request so the proxyRes handler can look it up
-    ;(req as IncomingMessage & { _watchtowerSessionId?: string })._watchtowerSessionId = sessionId
+    // Attach session ID and vendor to request so the proxyRes handler can use them
+    const augmented = req as IncomingMessage & { _watchtowerSessionId?: string; _watchtowerVendor?: VendorConfig }
+    augmented._watchtowerSessionId = sessionId
+    augmented._watchtowerVendor = vendor
 
     // Re-inject the pre-read body as a buffer stream so http-proxy can forward it
     const bodyStream = Readable.from(rawBody)
-    proxy.web(req, res, { target: upstreamBase, buffer: bodyStream })
+    proxy.web(req, res, { target: vendor.upstreamBase, buffer: bodyStream })
   })
 
   return server
 }
 
-export function startProxy(store: SessionStore, upstreamBase = 'https://api.anthropic.com'): http.Server {
-  const server = createProxyServer(store, upstreamBase)
+export function startProxy(store: SessionStore, options?: ProxyServerOptions): http.Server {
+  const server = createProxyServer(store, options)
   server.listen(PROXY_PORT)
   return server
 }

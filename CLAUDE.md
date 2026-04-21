@@ -58,22 +58,36 @@ Agent (any terminal)
 
 | File | Responsibility |
 |------|---------------|
-| `proxy.ts` | Transparent HTTP proxy; captures prompts, status, token usage from traffic |
+| `proxy.ts` | Transparent HTTP proxy; per-request vendor routing, captures prompts/status/tokens |
+| `vendors.ts` | Vendor config registry; `resolveVendor()` maps User-Agent to upstream + wire-format adapters |
 | `server.ts` | Express app: serves dashboard, REST endpoints, SSE stream |
 | `store.ts` | In-memory session state; EventEmitter for SSE broadcast |
 | `git-poller.ts` | Periodic `git` CLI calls against agent CWD to capture repo/branch/worktree |
-| `types.ts` | Shared TypeScript interfaces (`Session`, `GitContext`, etc.) |
+| `types.ts` | Shared TypeScript interfaces (`Session`, `GitContext`, `VendorConfig`, etc.) |
 | `dashboard.html` | Self-contained React SPA (inline React + Tailwind from CDN, no build step) |
 
 ### Key Types (`src/types.ts`)
 
 ```typescript
+type AgentType = "claude" | "codex" | "gemini" | "unknown";
 type AgentStatus = "working" | "needs_input" | "error" | "done";
+type LastContentType = "text" | "tool_use";
+
+interface VendorConfig {
+  readonly name: string;            // e.g. 'anthropic'
+  readonly agentType: AgentType;
+  readonly upstreamBase: string;    // e.g. 'https://api.anthropic.com'
+  readonly isCompletionRequest: (url: string) => boolean;
+  readonly extractUserPrompt: (body: Record<string, unknown>) => string | null;
+  readonly extractTokenUsage: (body: Record<string, unknown>) => { input: number; output: number } | null;
+  readonly classifyLastContent: (chunks: Record<string, unknown>[]) => LastContentType;
+}
 
 interface Session {
   id: string;
   name: string;
-  agent: "claude" | "codex" | "gemini" | "unknown";
+  pid: number | null;
+  agent: AgentType;
   status: AgentStatus;
   latestPrompt: string | null;
   git: GitContext | null;
@@ -83,6 +97,8 @@ interface Session {
   lastResponseAt: number;
   tokenUsage?: { input: number; output: number };
   errorMessage?: string;
+  errorCode?: number;
+  stale?: boolean;
 }
 
 interface GitContext {
@@ -92,6 +108,17 @@ interface GitContext {
   worktree: { path: string; shortName: string; isMainTree: boolean } | null;
 }
 ```
+
+### Vendor Routing (`src/vendors.ts`)
+
+The proxy resolves the upstream API target at request time (not at startup). Each vendor config bundles the upstream URL with wire-format adapters for prompt extraction, token usage, and content classification.
+
+Vendor is resolved per-request by (in priority order):
+1. `X-Watchtower-Vendor` header (explicit override)
+2. User-Agent substring matching (e.g. "claude" -> Anthropic)
+3. Unknown -> 421 error
+
+Currently only the Anthropic adapter is implemented. OpenAI and Gemini adapters are planned for Phase 4.
 
 ## Status State Machine
 
@@ -163,7 +190,8 @@ All four must be green. Do not commit if any check fails.
 ## Build Phases
 
 Implement in order, committing after each phase is green:
-1. **Phase 1 (MVP)**: proxy + server + store + git-poller + dashboard + basic tests
-2. **Phase 2 (Polish)**: `watchtower run` wrapper, filter tabs, token usage, audio chime
-3. **Phase 3 (History)**: SQLite state logging, prompt history, timeline
-4. **Phase 4 (Extensibility)**: POST /api/status, LAN access, tmux focus, worktree map
+1. **Phase 1 (MVP)**: ~~proxy + server + store + git-poller + dashboard + basic tests~~ DONE
+2. **Phase 1.5 (Vendor-Agnostic Proxy)**: VendorConfig interface, vendor registry, per-request routing, Anthropic adapter
+3. **Phase 2 (Polish)**: ~~`watchtower run` wrapper~~, filter tabs, ~~token usage~~, audio chime
+4. **Phase 3 (History)**: SQLite state logging, prompt history, timeline
+5. **Phase 4 (Extensibility)**: ~~POST /api/status~~, OpenAI + Gemini adapters, LAN access, tmux focus, worktree map

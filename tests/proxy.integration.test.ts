@@ -1,6 +1,8 @@
 import http from 'http'
 import { createProxyServer } from '../src/proxy'
+import { ANTHROPIC_CONFIG } from '../src/vendors'
 import { SessionStore } from '../src/store'
+import type { VendorConfig } from '../src/types'
 
 /**
  * Minimal upstream HTTP server to act as the API target.
@@ -18,9 +20,19 @@ function createUpstream(
   })
 }
 
+/** Build a test vendor config that routes to a local upstream server. */
+function testVendor(upstreamUrl: string): VendorConfig {
+  return {
+    ...ANTHROPIC_CONFIG,
+    upstreamBase: upstreamUrl,
+  }
+}
+
 function startProxy(store: SessionStore, upstreamUrl: string): Promise<{ server: http.Server; port: number }> {
   return new Promise((resolve) => {
-    const server = createProxyServer(store, upstreamUrl)
+    const server = createProxyServer(store, {
+      vendorOverrides: [testVendor(upstreamUrl)],
+    })
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address() as { port: number }
       resolve({ server, port: addr.port })
@@ -40,6 +52,7 @@ function postJson(port: number, path: string, body: unknown, headers: Record<str
         headers: {
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(payload),
+          'user-agent': 'claude-code/test',
           ...headers,
         },
       },
@@ -62,7 +75,9 @@ describe('proxy integration', () => {
 
   afterEach(async () => {
     await new Promise<void>((r) => proxyServer.server.close(() => r()))
-    await new Promise<void>((r) => upstream.server.close(() => r()))
+    if (upstream) {
+      await new Promise<void>((r) => upstream.server.close(() => r()))
+    }
     store.removeAllListeners()
   })
 
@@ -86,7 +101,7 @@ describe('proxy integration', () => {
     const session = store.get('integration-test')
     expect(session).toBeDefined()
     expect(session?.latestPrompt).toBe('Hello proxy')
-    expect(session?.agent).toBe('unknown')
+    expect(session?.agent).toBe('claude')
   })
 
   it('sets status to error on 4xx upstream response', async () => {
@@ -164,5 +179,26 @@ describe('proxy integration', () => {
     })
 
     expect(store.get('token-session')?.tokenUsage).toEqual({ input: 42, output: 99 })
+  })
+
+  it('returns 421 for unknown vendor (no matching user-agent)', async () => {
+    store = new SessionStore()
+    // Use createProxyServer directly with default registry (no overrides)
+    // so unknown user-agents get rejected
+    upstream = await createUpstream((_req, res) => {
+      res.writeHead(200)
+      res.end('{}')
+    })
+    proxyServer = await startProxy(store, upstream.url)
+
+    const res = await postJson(proxyServer.port, '/v1/messages', { messages: [] }, {
+      'user-agent': 'curl/7.88',
+      'x-watchtower-session': 'unknown-vendor',
+    })
+
+    // The test vendor matches on 'claude' in user-agent, so curl gets 421
+    expect(res.status).toBe(421)
+    const body = JSON.parse(res.body)
+    expect(body.error).toBe('unknown_vendor')
   })
 })

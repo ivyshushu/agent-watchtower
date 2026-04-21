@@ -45,5 +45,13 @@ trap 'kill "$TITLE_LOOP_PID" 2>/dev/null' EXIT
 # The loop will self-terminate once kill -0 stops finding the process.
 trap - EXIT
 
+# Set the base URL env var that matches the agent being launched.
+case "$AGENT" in
+  claude)  BASE_URL_VAR="ANTHROPIC_BASE_URL" ;;
+  codex)   BASE_URL_VAR="OPENAI_BASE_URL" ;;
+  gemini)  BASE_URL_VAR="GEMINI_BASE_URL" ;;
+  *)       BASE_URL_VAR="ANTHROPIC_BASE_URL" ;;
+esac
+
 # exec replaces this shell with the agent (same PID = $$).
-exec env ANTHROPIC_BASE_URL="$WATCHTOWER_PROXY" "$AGENT" "$@"
+exec env "$BASE_URL_VAR=$WATCHTOWER_PROXY" "$AGENT" "$@"

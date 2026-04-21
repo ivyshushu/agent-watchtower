@@ -107,8 +107,8 @@ describeE2E('E2E: Claude session through Watchtower proxy', () => {
   beforeAll(async () => {
     store = new SessionStore()
 
-    // Proxy forwards to real Anthropic API
-    proxyServer = createProxyServer(store, 'https://api.anthropic.com')
+    // Proxy forwards to real Anthropic API (resolved via user-agent header)
+    proxyServer = createProxyServer(store)
     proxyPort = await startOnRandomPort(proxyServer)
 
     // Express server for /api/sessions and SSE
